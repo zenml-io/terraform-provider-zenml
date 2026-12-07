@@ -88,11 +88,12 @@ type StackResource struct {
 }
 
 type StackResourceModel struct {
-	ID            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Components    types.Map    `tfsdk:"components"`
-	StepOperators types.Set    `tfsdk:"step_operators"`
-	Labels        types.Map    `tfsdk:"labels"`
+	ID                  types.String `tfsdk:"id"`
+	Name                types.String `tfsdk:"name"`
+	Components          types.Map    `tfsdk:"components"`
+	StepOperators       types.Set    `tfsdk:"step_operators"`
+	DefaultStepOperator types.String `tfsdk:"default_step_operator"`
+	Labels              types.Map    `tfsdk:"labels"`
 }
 
 // stepOperatorComponentType is the component type that ZenML allows to be
@@ -142,6 +143,14 @@ func (r *StackResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"`components.step_operator`.",
 				ElementType: types.StringType,
 				Optional:    true,
+			},
+			"default_step_operator": schema.StringAttribute{
+				MarkdownDescription: "ID of the step operator that ZenML " +
+					"marks as the stack's default. Must be one of the IDs in " +
+					"`step_operators`. If not set, the ZenML server picks the " +
+					"default from the order in which the provider sends the " +
+					"step operators, which is not under your control.",
+				Optional: true,
 			},
 			"labels": schema.MapAttribute{
 				MarkdownDescription: "Labels for the stack",
@@ -259,6 +268,67 @@ func (v stackConfigValidator) ValidateResource(ctx context.Context, req resource
 			}
 		}
 	}
+
+	validateDefaultStepOperator(ctx, data, &resp.Diagnostics)
+}
+
+// validateDefaultStepOperator checks that `default_step_operator` is a valid
+// ID and refers to one of the step operators in `step_operators`. Checks that
+// depend on unknown values are skipped; Terraform validates again at apply.
+func validateDefaultStepOperator(
+	ctx context.Context,
+	data StackResourceModel,
+	diags *diag.Diagnostics,
+) {
+	if data.DefaultStepOperator.IsNull() || data.DefaultStepOperator.IsUnknown() {
+		return
+	}
+
+	defaultID := data.DefaultStepOperator.ValueString()
+	if defaultID == "" || strings.TrimSpace(defaultID) != defaultID {
+		diags.AddAttributeError(
+			path.Root("default_step_operator"),
+			"Invalid default step operator ID",
+			fmt.Sprintf("The default step operator ID must be non-empty and must not "+
+				"contain leading or trailing whitespace, got %q.", defaultID),
+		)
+		return
+	}
+
+	if data.StepOperators.IsUnknown() {
+		return
+	}
+	if data.StepOperators.IsNull() {
+		diags.AddAttributeError(
+			path.Root("default_step_operator"),
+			"Missing step operators",
+			"`default_step_operator` can only be used together with `step_operators`. "+
+				"Add the step operator to `step_operators` instead of "+
+				"`components.step_operator`.",
+		)
+		return
+	}
+
+	elements := make([]types.String, 0, len(data.StepOperators.Elements()))
+	diags.Append(data.StepOperators.ElementsAs(ctx, &elements, false)...)
+	if diags.HasError() {
+		return
+	}
+	for _, el := range elements {
+		if el.IsUnknown() {
+			// The default may match an ID that is not known yet.
+			return
+		}
+		if !el.IsNull() && el.ValueString() == defaultID {
+			return
+		}
+	}
+
+	diags.AddAttributeError(
+		path.Root("default_step_operator"),
+		"Unknown default step operator",
+		fmt.Sprintf("The default step operator %q must also be listed in `step_operators`.", defaultID),
+	)
 }
 
 // ModifyPlan rejects plans that attach more than one step operator to a stack
@@ -368,6 +438,17 @@ func (r *StackResource) populateStackModel(
 			}
 		}
 
+		// The ZenML server returns the default component of each type first.
+		// Only track the default if the user manages it, so that stacks
+		// without `default_step_operator` don't show a diff.
+		if !data.DefaultStepOperator.IsNull() {
+			if useStepOperatorSet && len(stepOperatorIDs) > 0 {
+				data.DefaultStepOperator = types.StringValue(stepOperatorIDs[0])
+			} else {
+				data.DefaultStepOperator = types.StringNull()
+			}
+		}
+
 		labelValue := flattenStringMapToTFMap(stack.Metadata.Labels, data.Labels, diags)
 		if diags.HasError() {
 			return
@@ -465,6 +546,9 @@ func expandStackFromTF(
 	if diags.HasError() {
 		return nil
 	}
+	if !data.DefaultStepOperator.IsNull() && !data.DefaultStepOperator.IsUnknown() {
+		stepOperators = moveToFront(stepOperators, data.DefaultStepOperator.ValueString())
+	}
 	if len(stepOperators) > 0 {
 		components[stepOperatorComponentType] = append(
 			components[stepOperatorComponentType], stepOperators...,
@@ -472,6 +556,25 @@ func expandStackFromTF(
 	}
 
 	return components
+}
+
+// moveToFront returns a copy of ids with target as the first element. The
+// ZenML server uses the first ID of each component type as the default. If
+// target is not in ids, the order is left unchanged.
+func moveToFront(ids []string, target string) []string {
+	result := make([]string, 0, len(ids))
+	found := false
+	for _, id := range ids {
+		if id == target {
+			found = true
+			continue
+		}
+		result = append(result, id)
+	}
+	if !found {
+		return ids
+	}
+	return append([]string{target}, result...)
 }
 
 func expandStackComponentsFromTF(

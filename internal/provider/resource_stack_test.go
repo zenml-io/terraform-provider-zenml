@@ -183,6 +183,42 @@ func TestAccStack_multipleStepOperators(t *testing.T) {
 	})
 }
 
+func TestAccStack_defaultStepOperator(t *testing.T) {
+	var stackID string
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccStackConfig_withDefaultStepOperator("step_operator_b"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCaptureResourceAttr("zenml_stack.test", "id", &stackID),
+					resource.TestCheckResourceAttrPair(
+						"zenml_stack.test", "default_step_operator",
+						"zenml_stack_component.step_operator_b", "id",
+					),
+				),
+			},
+			{
+				Config:             testAccStackConfig_withDefaultStepOperator("step_operator_b"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			{
+				Config: testAccStackConfig_withDefaultStepOperator("step_operator_a"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckResourceAttrEquals("zenml_stack.test", "id", &stackID),
+					resource.TestCheckResourceAttrPair(
+						"zenml_stack.test", "default_step_operator",
+						"zenml_stack_component.step_operator_a", "id",
+					),
+				),
+			},
+		},
+	})
+}
+
 func testAccCaptureResourceAttr(resourceName, attr string, dest *string) resource.TestCheckFunc {
 	return func(state *terraform.State) error {
 		rs, ok := state.RootModule().Resources[resourceName]
@@ -479,4 +515,57 @@ resource "zenml_stack" "test" {
   }
 }
 `, testAccProviderConfig(), stepOperators)
+}
+
+func testAccStackConfig_withDefaultStepOperator(defaultResource string) string {
+	return fmt.Sprintf(`
+%s
+
+resource "zenml_stack_component" "artifact_store" {
+  name   = "test-store-default-step-op"
+  type   = "artifact_store"
+  flavor = "local"
+
+  configuration = {
+    path = "/tmp/artifacts"
+  }
+}
+
+resource "zenml_stack_component" "orchestrator" {
+  name   = "test-orchestrator-default-step-op"
+  type   = "orchestrator"
+  flavor = "local"
+}
+
+resource "zenml_stack_component" "step_operator_a" {
+  name   = "test-default-step-operator-a"
+  type   = "step_operator"
+  flavor = "kubernetes"
+}
+
+resource "zenml_stack_component" "step_operator_b" {
+  name   = "test-default-step-operator-b"
+  type   = "step_operator"
+  flavor = "kubernetes"
+}
+
+resource "zenml_stack" "test" {
+  name = "test-stack-default-step-op"
+
+  components = {
+    artifact_store = zenml_stack_component.artifact_store.id
+    orchestrator   = zenml_stack_component.orchestrator.id
+  }
+
+  step_operators = [
+    zenml_stack_component.step_operator_a.id,
+    zenml_stack_component.step_operator_b.id,
+  ]
+  default_step_operator = zenml_stack_component.%s.id
+
+  labels = {
+    environment = "test"
+  }
+}
+`, testAccProviderConfig(), defaultResource)
 }

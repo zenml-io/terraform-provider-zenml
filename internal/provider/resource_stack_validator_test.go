@@ -22,6 +22,18 @@ func validateStackConfig(
 	stepOperators tftypes.Value,
 ) resource.ValidateConfigResponse {
 	t.Helper()
+	return validateStackConfigWithDefault(
+		t, components, stepOperators, tftypes.NewValue(tftypes.String, nil),
+	)
+}
+
+func validateStackConfigWithDefault(
+	t *testing.T,
+	components map[string]tftypes.Value,
+	stepOperators tftypes.Value,
+	defaultStepOperator tftypes.Value,
+) resource.ValidateConfigResponse {
+	t.Helper()
 	ctx := context.Background()
 
 	schemaResp := &resource.SchemaResponse{}
@@ -35,11 +47,12 @@ func validateStackConfig(
 	raw := tftypes.NewValue(
 		schemaResp.Schema.Type().TerraformType(ctx),
 		map[string]tftypes.Value{
-			"id":             tftypes.NewValue(tftypes.String, nil),
-			"name":           tftypes.NewValue(tftypes.String, "stack"),
-			"components":     tftypes.NewValue(stringMap, components),
-			"step_operators": stepOperators,
-			"labels":         tftypes.NewValue(stringMap, nil),
+			"id":                    tftypes.NewValue(tftypes.String, nil),
+			"name":                  tftypes.NewValue(tftypes.String, "stack"),
+			"components":            tftypes.NewValue(stringMap, components),
+			"step_operators":        stepOperators,
+			"default_step_operator": defaultStepOperator,
+			"labels":                tftypes.NewValue(stringMap, nil),
 		},
 	)
 
@@ -157,5 +170,44 @@ func TestStackConfigValidator_SkipsConflictCheckForUnknownStepOperatorSet(t *tes
 	resp := validateStackConfig(t, components, tftypes.NewValue(stringSetType, tftypes.UnknownValue))
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+}
+
+func TestStackConfigValidator_DefaultStepOperator(t *testing.T) {
+	str := func(v interface{}) tftypes.Value { return tftypes.NewValue(tftypes.String, v) }
+	twoStepOperators := stepOperatorSet(str("step-op-1"), str("step-op-2"))
+	nullSet := tftypes.NewValue(stringSetType, nil)
+	unknownSet := tftypes.NewValue(stringSetType, tftypes.UnknownValue)
+
+	tests := []struct {
+		name                string
+		components          map[string]tftypes.Value
+		stepOperators       tftypes.Value
+		defaultStepOperator tftypes.Value
+		wantError           bool
+	}{
+		{"default in set", requiredStackComponents(), twoStepOperators, str("step-op-2"), false},
+		{"default not in set", requiredStackComponents(), twoStepOperators, str("step-op-3"), true},
+		{"default without step_operators", requiredStackComponents(), nullSet, str("step-op-1"), true},
+		{"default with components.step_operator", map[string]tftypes.Value{
+			"artifact_store": str("store-id"),
+			"orchestrator":   str("orch-id"),
+			"step_operator":  str("step-op-1"),
+		}, nullSet, str("step-op-1"), true},
+		{"empty default", requiredStackComponents(), twoStepOperators, str(""), true},
+		{"whitespace-padded default", requiredStackComponents(), twoStepOperators, str(" step-op-1 "), true},
+		{"unknown default", requiredStackComponents(), twoStepOperators, str(tftypes.UnknownValue), false},
+		{"unknown step_operators", requiredStackComponents(), unknownSet, str("step-op-1"), false},
+		{"unknown element in step_operators", requiredStackComponents(),
+			stepOperatorSet(str("step-op-1"), str(tftypes.UnknownValue)), str("step-op-3"), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := validateStackConfigWithDefault(t, tt.components, tt.stepOperators, tt.defaultStepOperator)
+			if resp.Diagnostics.HasError() != tt.wantError {
+				t.Fatalf("expected error=%v, got diagnostics %v", tt.wantError, resp.Diagnostics)
+			}
+		})
 	}
 }

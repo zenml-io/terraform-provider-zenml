@@ -80,10 +80,13 @@ resource "zenml_stack" "multi_step_operator_stack" {
     zenml_stack_component.gpu_step_operator.id,
     zenml_stack_component.cpu_step_operator.id,
   ]
+
+  # Optional: the step operator ZenML marks as the stack's default.
+  default_step_operator = zenml_stack_component.gpu_step_operator.id
 }
 ```
 
-`step_operators` is an unordered set, so you cannot choose which step operator the ZenML server treats as the stack's default; adding or removing one may change it. When a stack has more than one step operator, select one explicitly by name in each step, for example `@step(step_operator="gpu-step-operator")`, instead of relying on `step_operator=True`.
+`step_operators` is an unordered set. If `default_step_operator` is not set, the ZenML server picks the default from the order in which the provider sends the IDs, and adding or removing a step operator may change it. Set `default_step_operator` to control which one is the default.
 
 ## Argument Reference
 
@@ -105,6 +108,7 @@ resource "zenml_stack" "multi_step_operator_stack" {
   * `model_registry`
   * `sandbox`
 * `step_operators` - (Optional) A set of step operator component IDs. Use this to attach multiple step operators to the stack (requires ZenML server 0.94.3 or later when more than one is set). IDs must be non-empty and must not contain leading or trailing whitespace. Cannot be combined with `components.step_operator`; a single step operator can be configured either way.
+* `default_step_operator` - (Optional) The ID of the step operator that ZenML marks as the stack's default. Must also be listed in `step_operators`, and cannot be used with `components.step_operator`. Changing it updates the stack in place. When not set, the provider does not track the default, so changes made outside Terraform do not show up in the plan.
 * `labels` - (Optional) A map of labels to associate with the stack.
 
 ## Update Behavior

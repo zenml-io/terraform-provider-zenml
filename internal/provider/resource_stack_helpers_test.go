@@ -496,3 +496,134 @@ func TestCheckServerSupportsStepOperators(t *testing.T) {
 		})
 	}
 }
+
+func TestExpandStackFromTF_PutsDefaultStepOperatorFirst(t *testing.T) {
+	ctx := context.Background()
+
+	components, diags := types.MapValue(types.StringType, map[string]attr.Value{
+		"artifact_store": types.StringValue("store-id"),
+		"orchestrator":   types.StringValue("orch-id"),
+	})
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics creating components map: %v", diags)
+	}
+	stepOperators, diags := types.SetValue(types.StringType, []attr.Value{
+		types.StringValue("step-op-1"),
+		types.StringValue("step-op-2"),
+		types.StringValue("step-op-3"),
+	})
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics creating step operators set: %v", diags)
+	}
+
+	for _, defaultID := range []string{"step-op-1", "step-op-2", "step-op-3"} {
+		t.Run(defaultID, func(t *testing.T) {
+			data := &StackResourceModel{
+				Components:          components,
+				StepOperators:       stepOperators,
+				DefaultStepOperator: types.StringValue(defaultID),
+			}
+
+			var testDiags diag.Diagnostics
+			got := expandStackFromTF(ctx, data, &testDiags)
+			if testDiags.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", testDiags)
+			}
+			if len(got["step_operator"]) != 3 || got["step_operator"][0] != defaultID {
+				t.Fatalf("expected %q first, got %#v", defaultID, got["step_operator"])
+			}
+		})
+	}
+}
+
+func TestMoveToFront(t *testing.T) {
+	tests := []struct {
+		name   string
+		ids    []string
+		target string
+		want   []string
+	}{
+		{"already first", []string{"a", "b", "c"}, "a", []string{"a", "b", "c"}},
+		{"from the middle", []string{"a", "b", "c"}, "b", []string{"b", "a", "c"}},
+		{"from the end", []string{"a", "b", "c"}, "c", []string{"c", "a", "b"}},
+		{"not present", []string{"a", "b"}, "x", []string{"a", "b"}},
+		{"empty", nil, "x", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := moveToFront(tt.ids, tt.target)
+			if len(got) != len(tt.want) {
+				t.Fatalf("expected %v, got %v", tt.want, got)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Fatalf("expected %v, got %v", tt.want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestPopulateStackModel_DefaultStepOperator(t *testing.T) {
+	ctx := context.Background()
+	r := &StackResource{}
+
+	configuredSet, diags := types.SetValue(types.StringType, []attr.Value{
+		types.StringValue("step-op-1"),
+		types.StringValue("step-op-2"),
+	})
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics creating set: %v", diags)
+	}
+
+	tests := []struct {
+		name          string
+		priorDefault  types.String
+		apiStepOps    []string
+		wantDefault   types.String
+		stepOperators types.Set
+	}{
+		{
+			name:          "tracks server default when managed",
+			priorDefault:  types.StringValue("step-op-1"),
+			apiStepOps:    []string{"step-op-2", "step-op-1"},
+			wantDefault:   types.StringValue("step-op-2"),
+			stepOperators: configuredSet,
+		},
+		{
+			name:          "stays null when not managed",
+			priorDefault:  types.StringNull(),
+			apiStepOps:    []string{"step-op-2", "step-op-1"},
+			wantDefault:   types.StringNull(),
+			stepOperators: configuredSet,
+		},
+		{
+			name:          "becomes null when the stack has no step operators",
+			priorDefault:  types.StringValue("step-op-1"),
+			apiStepOps:    nil,
+			wantDefault:   types.StringNull(),
+			stepOperators: configuredSet,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := &StackResourceModel{
+				Components:          types.MapNull(types.StringType),
+				StepOperators:       tt.stepOperators,
+				DefaultStepOperator: tt.priorDefault,
+				Labels:              types.MapNull(types.StringType),
+			}
+
+			var diags diag.Diagnostics
+			r.populateStackModel(ctx, stackResponseWithStepOperators(tt.apiStepOps...), data, &diags)
+			if diags.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", diags)
+			}
+			if !data.DefaultStepOperator.Equal(tt.wantDefault) {
+				t.Fatalf("expected default_step_operator %v, got %v", tt.wantDefault, data.DefaultStepOperator)
+			}
+		})
+	}
+}
