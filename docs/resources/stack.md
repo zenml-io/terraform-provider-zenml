@@ -86,7 +86,7 @@ resource "zenml_stack" "multi_step_operator_stack" {
 }
 ```
 
-`step_operators` is an unordered set. If `default_step_operator` is not set, the ZenML server picks the default from the order in which the provider sends the IDs, and adding or removing a step operator may change it. Set `default_step_operator` to control which one is the default.
+`step_operators` is an unordered set. If `default_step_operator` is not set, the ZenML server picks the default from the order in which the provider sends the IDs. Any apply that updates the stack, even an unrelated change such as editing a label, may then switch the default to a different step operator without this showing up in the plan. For ZenML clients that use the stack's default step operator, this changes where steps configured with `step_operator=True` run. We recommend setting `default_step_operator` whenever a stack has more than one step operator.
 
 ## Argument Reference
 
