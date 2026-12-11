@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -20,6 +21,7 @@ import (
 var _ resource.Resource = &StackResource{}
 var _ resource.ResourceWithImportState = &StackResource{}
 var _ resource.ResourceWithConfigValidators = &StackResource{}
+var _ resource.ResourceWithModifyPlan = &StackResource{}
 
 // requiresReplaceIfRequiredComponentChanges is a plan modifier that triggers
 // resource replacement when required component types (orchestrator,
@@ -86,11 +88,22 @@ type StackResource struct {
 }
 
 type StackResourceModel struct {
-	ID         types.String `tfsdk:"id"`
-	Name       types.String `tfsdk:"name"`
-	Components types.Map    `tfsdk:"components"`
-	Labels     types.Map    `tfsdk:"labels"`
+	ID                  types.String `tfsdk:"id"`
+	Name                types.String `tfsdk:"name"`
+	Components          types.Map    `tfsdk:"components"`
+	StepOperators       types.Set    `tfsdk:"step_operators"`
+	DefaultStepOperator types.String `tfsdk:"default_step_operator"`
+	Labels              types.Map    `tfsdk:"labels"`
 }
+
+// stepOperatorComponentType is the component type that ZenML allows to be
+// attached to a stack multiple times.
+const stepOperatorComponentType = "step_operator"
+
+// minServerVersionMultipleComponentsPerType is the first ZenML server version
+// that supports attaching multiple components of the same type to a stack
+// (zenml-io/zenml#4671).
+const minServerVersionMultipleComponentsPerType = "0.94.3"
 
 func (r *StackResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_stack"
@@ -121,6 +134,23 @@ func (r *StackResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				PlanModifiers: []planmodifier.Map{
 					requiresReplaceIfRequiredComponentChanges{},
 				},
+			},
+			"step_operators": schema.SetAttribute{
+				MarkdownDescription: "Set of step operator component IDs to " +
+					"attach to the stack. Use this instead of " +
+					"`components.step_operator` when the stack needs more " +
+					"than one step operator. Cannot be combined with " +
+					"`components.step_operator`.",
+				ElementType: types.StringType,
+				Optional:    true,
+			},
+			"default_step_operator": schema.StringAttribute{
+				MarkdownDescription: "ID of the step operator that ZenML " +
+					"marks as the stack's default. Must be one of the IDs in " +
+					"`step_operators`. If not set, the ZenML server picks the " +
+					"default from the order in which the provider sends the " +
+					"step operators, which is not under your control.",
+				Optional: true,
 			},
 			"labels": schema.MapAttribute{
 				MarkdownDescription: "Labels for the stack",
@@ -192,7 +222,163 @@ func (v stackConfigValidator) ValidateResource(ctx context.Context, req resource
 				)
 			}
 		}
+
+		// Unknown values may still resolve to null, so only report a conflict
+		// once both sides are known. Terraform validates again at apply time.
+		if stepOperator, ok := componentElements[stepOperatorComponentType]; ok &&
+			!stepOperator.IsNull() && !stepOperator.IsUnknown() &&
+			!data.StepOperators.IsNull() && !data.StepOperators.IsUnknown() {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("step_operators"),
+				"Conflicting step operator configuration",
+				"Step operators can be configured either via `components.step_operator` "+
+					"or via `step_operators`, but not both. Use `step_operators` to "+
+					"attach multiple step operators to a stack.",
+			)
+		}
 	}
+
+	if !data.StepOperators.IsNull() && !data.StepOperators.IsUnknown() {
+		stepOperatorElements := make([]types.String, 0, len(data.StepOperators.Elements()))
+		resp.Diagnostics.Append(data.StepOperators.ElementsAs(ctx, &stepOperatorElements, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		for _, id := range stepOperatorElements {
+			if id.IsUnknown() {
+				continue
+			}
+			if id.IsNull() {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("step_operators"),
+					"Invalid step operator ID",
+					"Step operator IDs must not be null.",
+				)
+				continue
+			}
+			value := id.ValueString()
+			if value == "" || strings.TrimSpace(value) != value {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("step_operators"),
+					"Invalid step operator ID",
+					fmt.Sprintf("Step operator IDs must be non-empty and must not contain "+
+						"leading or trailing whitespace, got %q.", value),
+				)
+			}
+		}
+	}
+
+	validateDefaultStepOperator(ctx, data, &resp.Diagnostics)
+}
+
+// validateDefaultStepOperator checks that `default_step_operator` is a valid
+// ID and refers to one of the step operators in `step_operators`. Checks that
+// depend on unknown values are skipped; Terraform validates again at apply.
+func validateDefaultStepOperator(
+	ctx context.Context,
+	data StackResourceModel,
+	diags *diag.Diagnostics,
+) {
+	if data.DefaultStepOperator.IsNull() || data.DefaultStepOperator.IsUnknown() {
+		return
+	}
+
+	defaultID := data.DefaultStepOperator.ValueString()
+	if defaultID == "" || strings.TrimSpace(defaultID) != defaultID {
+		diags.AddAttributeError(
+			path.Root("default_step_operator"),
+			"Invalid default step operator ID",
+			fmt.Sprintf("The default step operator ID must be non-empty and must not "+
+				"contain leading or trailing whitespace, got %q.", defaultID),
+		)
+		return
+	}
+
+	if data.StepOperators.IsUnknown() {
+		return
+	}
+	if data.StepOperators.IsNull() {
+		diags.AddAttributeError(
+			path.Root("default_step_operator"),
+			"Missing step operators",
+			"`default_step_operator` can only be used together with `step_operators`. "+
+				"Add the step operator to `step_operators` instead of "+
+				"`components.step_operator`.",
+		)
+		return
+	}
+
+	elements := make([]types.String, 0, len(data.StepOperators.Elements()))
+	diags.Append(data.StepOperators.ElementsAs(ctx, &elements, false)...)
+	if diags.HasError() {
+		return
+	}
+	for _, el := range elements {
+		if el.IsUnknown() {
+			// The default may match an ID that is not known yet.
+			return
+		}
+		if !el.IsNull() && el.ValueString() == defaultID {
+			return
+		}
+	}
+
+	diags.AddAttributeError(
+		path.Root("default_step_operator"),
+		"Unknown default step operator",
+		fmt.Sprintf("The default step operator %q must also be listed in `step_operators`.", defaultID),
+	)
+}
+
+// ModifyPlan rejects plans that attach more than one step operator to a stack
+// when the ZenML server is too old to support multiple components of the same
+// type. Older servers silently keep only one of them, which would otherwise
+// surface as an "inconsistent result after apply" error after the stack has
+// already been modified.
+func (r *StackResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || r.client == nil {
+		return
+	}
+
+	var stepOperators types.Set
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("step_operators"), &stepOperators)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	resp.Diagnostics.Append(checkServerSupportsStepOperators(r.client.ServerVersion, stepOperators)...)
+}
+
+// checkServerSupportsStepOperators returns an error diagnostic if more than
+// one step operator is configured and the server version is known to be older
+// than minServerVersionMultipleComponentsPerType. Unparseable or unknown
+// server versions are not rejected.
+func checkServerSupportsStepOperators(serverVersion string, stepOperators types.Set) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	if stepOperators.IsNull() || stepOperators.IsUnknown() || len(stepOperators.Elements()) <= 1 {
+		return diags
+	}
+
+	current, err := version.NewVersion(serverVersion)
+	if err != nil {
+		return diags
+	}
+	minimum := version.Must(version.NewVersion(minServerVersionMultipleComponentsPerType))
+	if !current.LessThan(minimum) {
+		return diags
+	}
+
+	diags.AddAttributeError(
+		path.Root("step_operators"),
+		"Multiple step operators not supported by ZenML server",
+		fmt.Sprintf("Attaching more than one step operator to a stack requires ZenML "+
+			"server version %s or later, but the server reports version %s. "+
+			"Upgrade the ZenML server or configure at most one step operator.",
+			minServerVersionMultipleComponentsPerType, serverVersion),
+	)
+	return diags
 }
 
 func (r *StackResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -225,12 +411,42 @@ func (r *StackResource) populateStackModel(
 	data.Name = types.StringValue(stack.Name)
 
 	if stack.Metadata != nil {
-		componentValue := r.flattenStackComponentsToTFMap(ctx, stack.Metadata.Components, data.Components, diags)
+		apiComponents := stack.Metadata.Components
+
+		// Step operators are tracked in the dedicated `step_operators` set if
+		// the user manages them there, or if the stack has more than one step
+		// operator (which `components` cannot represent). Otherwise they stay
+		// in `components.step_operator` for backwards compatibility.
+		stepOperatorIDs := componentIDs(apiComponents[stepOperatorComponentType])
+		useStepOperatorSet := !data.StepOperators.IsNull() || len(stepOperatorIDs) > 1
+		if useStepOperatorSet {
+			apiComponents = withoutComponentType(apiComponents, stepOperatorComponentType)
+		}
+
+		componentValue := r.flattenStackComponentsToTFMap(ctx, apiComponents, data.Components, diags)
 		if diags.HasError() {
 			return
 		}
 		if componentValue != nil {
 			data.Components = *componentValue
+		}
+
+		if useStepOperatorSet {
+			data.StepOperators = flattenStringSliceToTFSet(stepOperatorIDs, diags)
+			if diags.HasError() {
+				return
+			}
+		}
+
+		// The ZenML server returns the default component of each type first.
+		// Only track the default if the user manages it, so that stacks
+		// without `default_step_operator` don't show a diff.
+		if !data.DefaultStepOperator.IsNull() {
+			if useStepOperatorSet && len(stepOperatorIDs) > 0 {
+				data.DefaultStepOperator = types.StringValue(stepOperatorIDs[0])
+			} else {
+				data.DefaultStepOperator = types.StringNull()
+			}
 		}
 
 		labelValue := flattenStringMapToTFMap(stack.Metadata.Labels, data.Labels, diags)
@@ -241,6 +457,124 @@ func (r *StackResource) populateStackModel(
 			data.Labels = *labelValue
 		}
 	}
+}
+
+// componentIDs returns the trimmed, non-empty IDs of the given components.
+func componentIDs(components []ComponentResponse) []string {
+	ids := make([]string, 0, len(components))
+	for _, comp := range components {
+		id := strings.TrimSpace(comp.ID)
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// withoutComponentType returns a shallow copy of components without the given
+// component type.
+func withoutComponentType(
+	components map[string][]ComponentResponse,
+	componentType string,
+) map[string][]ComponentResponse {
+	if components == nil {
+		return nil
+	}
+	result := make(map[string][]ComponentResponse, len(components))
+	for compType, compList := range components {
+		if compType != componentType {
+			result[compType] = compList
+		}
+	}
+	return result
+}
+
+// flattenStringSliceToTFSet converts a list of strings into a Terraform set.
+// An empty list is represented as an empty (non-null) set.
+func flattenStringSliceToTFSet(values []string, diags *diag.Diagnostics) types.Set {
+	elements := make([]attr.Value, 0, len(values))
+	for _, v := range values {
+		elements = append(elements, types.StringValue(v))
+	}
+	set, setDiags := types.SetValue(types.StringType, elements)
+	diags.Append(setDiags...)
+	return set
+}
+
+// expandStepOperatorsFromTF converts the `step_operators` set into a list of
+// component IDs. Values are passed through unchanged (the config validator
+// rejects null, empty and whitespace-padded IDs) so that the stack returned by
+// the API matches the plan exactly.
+func expandStepOperatorsFromTF(
+	ctx context.Context,
+	stepOperators types.Set,
+	diags *diag.Diagnostics,
+) []string {
+	if stepOperators.IsNull() || stepOperators.IsUnknown() {
+		return nil
+	}
+
+	elements := make([]types.String, 0, len(stepOperators.Elements()))
+	diags.Append(stepOperators.ElementsAs(ctx, &elements, false)...)
+	if diags.HasError() {
+		return nil
+	}
+
+	ids := make([]string, 0, len(elements))
+	for _, el := range elements {
+		if el.IsNull() || el.IsUnknown() {
+			continue
+		}
+		ids = append(ids, el.ValueString())
+	}
+	return ids
+}
+
+// expandStackFromTF builds the component map sent to the ZenML API from both
+// the `components` map and the `step_operators` set.
+func expandStackFromTF(
+	ctx context.Context,
+	data *StackResourceModel,
+	diags *diag.Diagnostics,
+) map[string][]string {
+	components := expandStackComponentsFromTF(ctx, data.Components, diags)
+	if diags.HasError() {
+		return nil
+	}
+
+	stepOperators := expandStepOperatorsFromTF(ctx, data.StepOperators, diags)
+	if diags.HasError() {
+		return nil
+	}
+	if !data.DefaultStepOperator.IsNull() && !data.DefaultStepOperator.IsUnknown() {
+		stepOperators = moveToFront(stepOperators, data.DefaultStepOperator.ValueString())
+	}
+	if len(stepOperators) > 0 {
+		components[stepOperatorComponentType] = append(
+			components[stepOperatorComponentType], stepOperators...,
+		)
+	}
+
+	return components
+}
+
+// moveToFront returns a copy of ids with target as the first element. The
+// ZenML server uses the first ID of each component type as the default. If
+// target is not in ids, the order is left unchanged.
+func moveToFront(ids []string, target string) []string {
+	result := make([]string, 0, len(ids))
+	found := false
+	for _, id := range ids {
+		if id == target {
+			found = true
+			continue
+		}
+		result = append(result, id)
+	}
+	if !found {
+		return ids
+	}
+	return append([]string{target}, result...)
 }
 
 func expandStackComponentsFromTF(
@@ -385,7 +719,7 @@ func (r *StackResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	components := expandStackComponentsFromTF(ctx, data.Components, &resp.Diagnostics)
+	components := expandStackFromTF(ctx, &data, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -457,7 +791,7 @@ func (r *StackResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
-	components := expandStackComponentsFromTF(ctx, data.Components, &resp.Diagnostics)
+	components := expandStackFromTF(ctx, &data, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
